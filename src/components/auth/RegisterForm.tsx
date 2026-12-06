@@ -7,7 +7,7 @@ import { useRouter } from "next/navigation";
 
 import Toast from "@/components/ui/Toast";
 
-import { registerUser } from "@/lib/auth";
+import { isValidEmail, registerUser } from "@/lib/auth";
 
 export default function RegisterForm() {
   const router = useRouter();
@@ -52,10 +52,6 @@ export default function RegisterForm() {
     showToast(`${provider} sign-up will be available soon.`);
   }
 
-  function validateEmail(email: string) {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  }
-
   function handleChange(e: ChangeEvent<HTMLInputElement>) {
     const { name, value } = e.target;
 
@@ -67,7 +63,7 @@ export default function RegisterForm() {
     if (name === "email") {
       setFormErrors((prev) => ({
         ...prev,
-        email: value && !validateEmail(value) ? "Please enter a valid email address." : "",
+        email: value && !isValidEmail(value) ? "Please enter a valid email address." : "",
       }));
     }
   }
@@ -78,7 +74,7 @@ export default function RegisterForm() {
     setFormErrors((prev) => ({
       ...prev,
       email:
-        e.target.value && !validateEmail(e.target.value)
+        e.target.value && !isValidEmail(e.target.value)
           ? "Please enter a valid email address."
           : "",
     }));
@@ -94,7 +90,7 @@ export default function RegisterForm() {
       return;
     }
 
-    if (!validateEmail(formData.email)) {
+    if (!isValidEmail(formData.email)) {
       setFormErrors((prev) => ({
         ...prev,
         email: "Please enter a valid email address.",

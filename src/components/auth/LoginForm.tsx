@@ -12,6 +12,7 @@ import Toast from "@/components/ui/Toast";
 import {
   loginUser,
   getRedirectPath,
+  isValidEmail,
 } from "@/lib/auth";
 
 export default function LoginForm() {
@@ -67,10 +68,6 @@ export default function LoginForm() {
     showToast(`${provider} sign-in will be available soon.`);
   }
 
-  function validateEmail(email: string) {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  }
-
   function handleChange(
     e: ChangeEvent<HTMLInputElement>
   ) {
@@ -85,7 +82,7 @@ export default function LoginForm() {
       setFormErrors((prev) => ({
         ...prev,
         email:
-          value && !validateEmail(value)
+          value && !isValidEmail(value)
             ? "Please enter a valid email address."
             : "",
       }));
@@ -101,7 +98,7 @@ export default function LoginForm() {
       ...prev,
       email:
         e.target.value &&
-        !validateEmail(e.target.value)
+        !isValidEmail(e.target.value)
           ? "Please enter a valid email address."
           : "",
     }));
@@ -123,7 +120,7 @@ export default function LoginForm() {
       return;
     }
 
-    if (!validateEmail(formData.email)) {
+    if (!isValidEmail(formData.email)) {
       setFormErrors((prev) => ({
         ...prev,
         email: "Please enter a valid email address.",

@@ -3,6 +3,7 @@
 import { useState, type ChangeEvent } from "react";
 import Link from "next/link";
 import { Eye, EyeOff, ArrowRight } from "lucide-react";
+import { isValidEmail } from "@/lib/auth";
 
 export default function ForgotPasswordForm() {
   const [showPassword, setShowPassword] = useState(false);
@@ -10,15 +11,11 @@ export default function ForgotPasswordForm() {
     email: "",
   });
 
-  function validateEmail(email: string) {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  }
-
   function handleEmailBlur(e: ChangeEvent<HTMLInputElement>) {
     setFormErrors((prev) => ({
       ...prev,
       email:
-        e.target.value && !validateEmail(e.target.value)
+        e.target.value && !isValidEmail(e.target.value)
           ? "Please enter a valid email address."
           : "",
     }));
@@ -28,7 +25,7 @@ export default function ForgotPasswordForm() {
     setFormErrors((prev) => ({
       ...prev,
       email:
-        e.target.value && !validateEmail(e.target.value)
+        e.target.value && !isValidEmail(e.target.value)
           ? "Please enter a valid email address."
           : "",
     }));

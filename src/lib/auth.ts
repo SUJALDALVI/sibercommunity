@@ -1,5 +1,9 @@
 import { supabase } from "./supabase/supabase";
 
+export function isValidEmail(email: string) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 export async function registerUser(data: {
   fullName: string;
   email: string;

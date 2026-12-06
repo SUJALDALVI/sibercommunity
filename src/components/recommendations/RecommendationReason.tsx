@@ -11,7 +11,7 @@ import type { RecommendationReasonCode } from "@/lib/recommendations/recommendat
 
 interface RecommendationReasonProps {
   reasonCode: RecommendationReasonCode;
-  reasonLabel: string;
+  reasonBadge: string;
 }
 
 // Color mapping per reason code, using existing Siber palette conventions.
@@ -26,15 +26,15 @@ const codeStyles: Record<RecommendationReasonCode, string> = {
 
 export default function RecommendationReason({
   reasonCode,
-  reasonLabel,
+  reasonBadge,
 }: RecommendationReasonProps) {
-  if (!reasonLabel || reasonCode === "none") return null;
+  if (!reasonBadge || reasonCode === "none") return null;
 
   return (
     <span
       className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-tight ${codeStyles[reasonCode]}`}
     >
-      {reasonLabel}
+      {reasonBadge}
     </span>
   );
 }

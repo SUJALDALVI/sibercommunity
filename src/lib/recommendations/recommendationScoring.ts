@@ -1,300 +1,449 @@
-/**
- * Recommendation scoring engine.
- *
- * Pure functions — no Supabase, no React, no side effects.
- * Entirely deterministic and unit-testable in isolation.
- *
- * Scoring breakdown (max 90 pts):
- *   [A] Interest keyword match  0–40 pts  (max 5 matches × 8 pts)
- *   [B] Skill keyword match     0–20 pts  (max 4 matches × 5 pts)
- *   [C] Capacity availability   0–10 pts  (proportional to free slots)
- *   [D] Recency signal          0–10 pts  (created within recent window)
- *   [E] Popularity signal       0–10 pts  (member count thresholds)
- */
-
 import type {
-  CommunityWithCount,
-  UserSignals,
-  ScoredCommunity,
+  CommunityWithStats,
   RecommendationReasonCode,
+  RecentRecommendationEvents,
+  ScoreBreakdown,
+  ScoredCommunity,
+  UserSignals,
 } from "./recommendationTypes";
 
-// ── Interest → keyword map ────────────────────────────────────────────────────
-//
-// Maps each onboarding interest (exact strings from StepOne.tsx) to a list of
-// lowercase keywords checked against community name + goal + description.
-// Only interests confirmed to exist in the database are mapped here.
+const BASE_TAG_WEIGHT = 0.45;
+const BASE_READINESS_WEIGHT = 0.25;
+const ACTIVITY_WEIGHT = 0.15;
+const FRESHNESS_WEIGHT = 0.15;
+const MAX_COLLAB_WEIGHT = 0.25;
 
-export const INTEREST_KEYWORDS: Record<string, string[]> = {
-  "Computer Science": ["computer science", "cs", "algorithm", "data structure", "programming", "software"],
-  "Artificial Intelligence": ["artificial intelligence", "ai", "machine learning", "deep learning", "neural", "llm", "nlp"],
-  "Web Development": ["web", "frontend", "backend", "fullstack", "full-stack", "html", "css", "javascript", "react", "next", "vue", "angular", "node"],
-  "Android Development": ["android", "mobile", "kotlin", "flutter", "dart", "ios", "react native"],
-  "Cyber Security": ["cyber", "security", "hacking", "penetration", "ctf", "infosec", "cryptograph"],
-  "Cloud Computing": ["cloud", "aws", "azure", "gcp", "devops", "docker", "kubernetes", "infrastructure"],
-  "UI / UX": ["ui", "ux", "design", "figma", "prototyping", "user experience", "interface"],
-  "Data Science": ["data science", "data", "analytics", "pandas", "numpy", "visualization", "statistics", "sql"],
+const TOPIC_SYNONYMS: Record<string, string[]> = {
+  Coding: [
+    "code", "coding", "computer science", "programming", "developer",
+    "development", "software", "web", "react", "typescript", "python",
+    "javascript", "java", "node", "frontend", "backend", "ide", "git",
+  ],
+  "Gym/Fitness": [
+    "gym", "fitness", "workout", "workouts", "nutrition", "exercise",
+    "strength training",
+  ],
+  Trekking: ["trek", "trekking", "hike", "hiking", "trail", "camping"],
+  AI: [
+    "ai", "artificial intelligence", "machine learning", "ml", "llm",
+    "deep learning", "neural",
+  ],
 };
 
-// Skill keywords — maps skill names (from StepTwo.tsx) to searchable tokens.
-export const SKILL_KEYWORDS: Record<string, string[]> = {
-  "Java": ["java"],
-  "C++": ["c++", "cpp"],
-  "Python": ["python"],
-  "JavaScript": ["javascript", "js"],
-  "TypeScript": ["typescript", "ts"],
-  "React": ["react"],
-  "Next.js": ["next.js", "nextjs", "next"],
-  "Node.js": ["node.js", "nodejs", "node"],
-  "Express": ["express"],
-  "MongoDB": ["mongodb", "mongo"],
-  "MySQL": ["mysql"],
-  "PostgreSQL": ["postgresql", "postgres"],
-  "Flutter": ["flutter"],
-  "Android": ["android"],
-  "AWS": ["aws", "amazon web"],
-  "Docker": ["docker", "container"],
-  "Git": ["git", "github", "gitlab"],
-  "Machine Learning": ["machine learning", "ml", "deep learning"],
-};
-
-// ── Scoring constants ─────────────────────────────────────────────────────────
-
-const INTEREST_MATCH_PTS = 8;   // per matched interest, up to 5 matches
-const INTEREST_MAX_MATCHES = 5;
-const SKILL_MATCH_PTS = 5;      // per matched skill, up to 4 matches
-const SKILL_MAX_MATCHES = 4;
-const CAPACITY_MAX_PTS = 10;
-const RECENCY_RECENT_PTS = 10;  // created within RECENCY_RECENT_DAYS
-const RECENCY_MEDIUM_PTS = 5;   // created within RECENCY_MEDIUM_DAYS
-const RECENCY_RECENT_DAYS = 30;
-const RECENCY_MEDIUM_DAYS = 90;
-const POPULARITY_HIGH_PTS = 10;
-const POPULARITY_MED_PTS = 5;
-const POPULARITY_LOW_PTS = 2;
-const POPULARITY_HIGH_THRESHOLD = 10;
-const POPULARITY_MED_THRESHOLD = 5;
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/** Combine community textual fields into a single searchable lowercase string. */
-function communitySearchText(c: CommunityWithCount): string {
-  return `${c.name} ${c.goal} ${c.description ?? ""}`.toLowerCase();
+function normalizeText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9+#.]+/g, " ").trim();
 }
 
-/** Count how many keywords from the list appear in the search text. */
-function countKeywordMatches(text: string, keywords: string[]): number {
-  return keywords.filter((kw) => text.includes(kw)).length;
+function containsPhrase(text: string, phrase: string): boolean {
+  const normalizedPhrase = normalizeText(phrase);
+  if (!normalizedPhrase) return false;
+  return ` ${normalizeText(text)} `.includes(` ${normalizedPhrase} `);
 }
 
-/** Days elapsed since the given ISO timestamp. */
-function daysSince(isoTimestamp: string): number {
-  const ms = Date.now() - new Date(isoTimestamp).getTime();
-  return ms / (1000 * 60 * 60 * 24);
+function topicsIn(text: string): string[] {
+  return Object.entries(TOPIC_SYNONYMS)
+    .filter(([, terms]) => terms.some((term) => containsPhrase(text, term)))
+    .map(([topic]) => topic);
 }
 
-// ── Main scoring function ─────────────────────────────────────────────────────
-
-export interface ScoreBreakdown {
-  interestPts: number;
-  skillPts: number;
-  capacityPts: number;
-  recencyPts: number;
-  popularityPts: number;
-  total: number;
-  topInterestMatch: string | null;
-  topSkillMatch: string | null;
+function communityText(community: CommunityWithStats): string {
+  return `${community.name} ${community.goal} ${community.description ?? ""}`;
 }
 
-/**
- * Score a single community against the user's signals.
- * Returns a detailed breakdown for testing and transparency.
- */
-export function scoreCommunity(
-  community: CommunityWithCount,
+interface MatchedSignal {
+  kind: "interest" | "skill" | "role";
+  value: string;
+  topic: string;
+}
+
+interface ScoredCandidate {
+  community: CommunityWithStats;
+  score: number;
+  breakdown: ScoreBreakdown;
+  reasonBadge: string;
+  reasonCode: RecommendationReasonCode;
+  reasonMatch: string | null;
+}
+
+function matchTagSkill(
+  community: CommunityWithStats,
   signals: UserSignals
-): ScoreBreakdown {
-  const text = communitySearchText(community);
+): { score: number; matched: MatchedSignal | null } {
+  const text = communityText(community);
+  const communityTopics = new Set(topicsIn(text));
+  const userSignals: Array<{ kind: MatchedSignal["kind"]; value: string }> = [
+    ...signals.interests.map((value) => ({ kind: "interest" as const, value })),
+    ...signals.skills.map((value) => ({ kind: "skill" as const, value })),
+    ...(signals.role ? [{ kind: "role" as const, value: signals.role }] : []),
+  ];
 
-  // [A] Interest keyword match
-  let interestPts = 0;
-  let topInterestMatch: string | null = null;
-  let interestMatchCount = 0;
+  if (userSignals.length === 0) return { score: 0, matched: null };
 
-  for (const interest of signals.interests) {
-    if (interestMatchCount >= INTEREST_MAX_MATCHES) break;
-    const keywords = INTEREST_KEYWORDS[interest];
-    if (!keywords) continue;
-    const matches = countKeywordMatches(text, keywords);
-    if (matches > 0) {
-      interestPts += INTEREST_MATCH_PTS;
-      interestMatchCount++;
-      if (!topInterestMatch) topInterestMatch = interest;
+  let matches = 0;
+  let firstMatch: MatchedSignal | null = null;
+
+  for (const signal of userSignals) {
+    const signalTopics = topicsIn(signal.value);
+    const sharedTopic = signalTopics.find((topic) => communityTopics.has(topic));
+    const directMatch =
+      normalizeText(signal.value).length > 1 &&
+      containsPhrase(text, signal.value);
+
+    if (!sharedTopic && !directMatch) continue;
+
+    matches++;
+    if (!firstMatch) {
+      firstMatch = {
+        ...signal,
+        topic: sharedTopic ?? signal.value,
+      };
     }
   }
-  interestPts = Math.min(interestPts, INTEREST_MAX_MATCHES * INTEREST_MATCH_PTS);
 
-  // [B] Skill keyword match
-  let skillPts = 0;
-  let topSkillMatch: string | null = null;
-  let skillMatchCount = 0;
+  return { score: matches / userSignals.length, matched: firstMatch };
+}
 
-  for (const skill of signals.skills) {
-    if (skillMatchCount >= SKILL_MAX_MATCHES) break;
-    const keywords = SKILL_KEYWORDS[skill];
-    if (!keywords) continue;
-    const matches = countKeywordMatches(text, keywords);
-    if (matches > 0) {
-      skillPts += SKILL_MATCH_PTS;
-      skillMatchCount++;
-      if (!topSkillMatch) topSkillMatch = skill;
-    }
+function readinessScore(community: CommunityWithStats): number {
+  let score = 0;
+
+  if ((community.description ?? "").trim().length > 20) {
+    score += 0.4;
   }
-  skillPts = Math.min(skillPts, SKILL_MAX_MATCHES * SKILL_MATCH_PTS);
 
-  // [C] Capacity availability
-  const availableSlots = Math.max(0, community.max_members - community.member_count);
-  const capacityPts =
-    community.max_members > 0
-      ? Math.round((availableSlots / community.max_members) * CAPACITY_MAX_PTS)
-      : 0;
+  if (community.member_count === 1) {
+    score += 0.1;
+  } else if (community.member_count === 2) {
+    score += 0.25;
+  } else if (community.member_count >= 3) {
+    score += 0.4;
+  }
 
-  // [D] Recency signal
-  const age = daysSince(community.created_at);
-  const recencyPts =
-    age <= RECENCY_RECENT_DAYS
-      ? RECENCY_RECENT_PTS
-      : age <= RECENCY_MEDIUM_DAYS
-      ? RECENCY_MEDIUM_PTS
-      : 0;
+  const hasCapacity =
+    community.max_members === null ||
+    community.member_count < community.max_members * 0.9;
+  if (hasCapacity) {
+    score += 0.2;
+  }
 
-  // [E] Popularity signal
-  const popularityPts =
-    community.member_count >= POPULARITY_HIGH_THRESHOLD
-      ? POPULARITY_HIGH_PTS
-      : community.member_count >= POPULARITY_MED_THRESHOLD
-      ? POPULARITY_MED_PTS
-      : POPULARITY_LOW_PTS;
+  return Math.min(1, score);
+}
+
+function activityScore(community: CommunityWithStats): number {
+  const posters = Math.max(0, community.active_posters_14d);
+  const meetings = Math.max(0, community.meetings_14d);
+  const posterScore = Math.min(1, Math.log1p(posters) / Math.log1p(10));
+  const meetingScore = Math.min(1, Math.log1p(meetings) / Math.log1p(5));
+  return 0.7 * posterScore + 0.3 * meetingScore;
+}
+
+function freshnessScore(createdAt: string, now: number): number {
+  const createdTime = new Date(createdAt).getTime();
+  if (!Number.isFinite(createdTime)) return 0;
+
+  const ageDays = Math.max(0, (now - createdTime) / (1000 * 60 * 60 * 24));
+  return Math.exp((-Math.LN2 * ageDays) / 14);
+}
+
+function collaborationConfidence(totalMemberships: number): number {
+  return Math.min(1, Math.max(0, totalMemberships) / 200);
+}
+
+function scoreWeights(confidence: number) {
+  const collabWeight = MAX_COLLAB_WEIGHT * confidence;
+  const shiftedWeight = collabWeight;
+  const signalBaseWeight = BASE_TAG_WEIGHT + BASE_READINESS_WEIGHT;
 
   return {
-    interestPts,
-    skillPts,
-    capacityPts,
-    recencyPts,
-    popularityPts,
-    total: interestPts + skillPts + capacityPts + recencyPts + popularityPts,
-    topInterestMatch,
-    topSkillMatch,
+    tagWeight:
+      BASE_TAG_WEIGHT -
+      shiftedWeight * (BASE_TAG_WEIGHT / signalBaseWeight),
+    readinessWeight:
+      BASE_READINESS_WEIGHT -
+      shiftedWeight * (BASE_READINESS_WEIGHT / signalBaseWeight),
+    collabWeight,
   };
 }
 
-// ── Reason derivation ─────────────────────────────────────────────────────────
-
-/**
- * Derive the human-readable reason label from a score breakdown.
- * Only returns a reason that is directly supported by the data.
- */
-export function deriveReason(
-  breakdown: ScoreBreakdown,
-  community: CommunityWithCount
-): { reasonCode: RecommendationReasonCode; reasonLabel: string; reasonMatch: string | null } {
-  // Priority: interest > skill > available > popular > new > none
-  if (breakdown.interestPts > 0 && breakdown.topInterestMatch) {
-    return {
-      reasonCode: "interest",
-      reasonLabel: `Matches your interest in ${breakdown.topInterestMatch}`,
-      reasonMatch: breakdown.topInterestMatch,
-    };
+function collaborativeScore(
+  communityId: string,
+  signals: UserSignals
+): number {
+  const candidateMembers =
+    signals.membershipsByCommunity.get(communityId) ?? new Set<string>();
+  if (candidateMembers.size === 0 || signals.memberCommunityIds.size === 0) {
+    return 0;
   }
 
-  if (breakdown.skillPts > 0 && breakdown.topSkillMatch) {
-    return {
-      reasonCode: "skill",
-      reasonLabel: `Matches your skill in ${breakdown.topSkillMatch}`,
-      reasonMatch: breakdown.topSkillMatch,
-    };
+  let bestSimilarity = 0;
+  for (const memberCommunityId of signals.memberCommunityIds) {
+    const memberSet =
+      signals.membershipsByCommunity.get(memberCommunityId) ?? new Set<string>();
+    if (memberSet.size === 0) continue;
+
+    let sharedMembers = 0;
+    for (const memberId of candidateMembers) {
+      if (memberSet.has(memberId)) sharedMembers++;
+    }
+
+    const unionSize = candidateMembers.size + memberSet.size - sharedMembers;
+    if (unionSize > 0) {
+      bestSimilarity = Math.max(bestSimilarity, sharedMembers / unionSize);
+    }
   }
 
-  const isAvailable = community.member_count < community.max_members;
-  if (breakdown.recencyPts > 0 && isAvailable) {
-    return {
-      reasonCode: "available",
-      reasonLabel: "Active community with available spots",
-      reasonMatch: null,
-    };
-  }
-
-  if (breakdown.popularityPts >= POPULARITY_HIGH_PTS) {
-    return {
-      reasonCode: "popular",
-      reasonLabel: "Popular among Siber members",
-      reasonMatch: null,
-    };
-  }
-
-  if (breakdown.recencyPts === RECENCY_RECENT_PTS) {
-    return {
-      reasonCode: "new",
-      reasonLabel: "Recently created community",
-      reasonMatch: null,
-    };
-  }
-
-  return { reasonCode: "none", reasonLabel: "", reasonMatch: null };
+  return bestSimilarity;
 }
 
-// ── Pipeline entry point ──────────────────────────────────────────────────────
+function seenPenalty(events?: RecentRecommendationEvents): number {
+  if (!events) return 0;
+  return events.impressions >= 3 && events.views + events.requests === 0
+    ? 0.2
+    : 0;
+}
 
-/**
- * Score and rank a list of candidate communities for a user.
- *
- * Filters out:
- *   - communities the user is already a member of
- *   - communities with a pending or approved join request
- *   - communities where max_members = 0 (should not exist, defensive)
- *
- * Returns up to `limit` communities sorted descending by score.
- */
-export function rankCommunities(
-  candidates: CommunityWithCount[],
+function scoreBreakdown(
+  community: CommunityWithStats,
   signals: UserSignals,
-  limit = 5
-): ScoredCommunity[] {
-  const seen = new Set<string>();
-  const scored: ScoredCommunity[] = [];
+  now: number
+): { breakdown: ScoreBreakdown; matched: MatchedSignal | null } {
+  const tagMatch = matchTagSkill(community, signals);
+  return {
+    breakdown: {
+      tagSkillMatch: tagMatch.score,
+      readiness: readinessScore(community),
+      activity: activityScore(community),
+      freshness: freshnessScore(community.created_at, now),
+      collabScore: collaborativeScore(community.id, signals),
+      seenPenalty: seenPenalty(
+        signals.recentEventsByCommunity.get(community.id)
+      ),
+    },
+    matched: tagMatch.matched,
+  };
+}
 
-  for (const community of candidates) {
-    // Deduplication
-    if (seen.has(community.id)) continue;
-    seen.add(community.id);
+function weightedScore(
+  breakdown: ScoreBreakdown,
+  confidence: number
+): number {
+  // Preserve the requested cold-start formula while keeping all weights
+  // normalized as collaborative confidence grows.
+  const { tagWeight, readinessWeight, collabWeight } = scoreWeights(confidence);
 
-    // Exclude already joined
-    if (signals.memberCommunityIds.has(community.id)) continue;
+  const total =
+    tagWeight * breakdown.tagSkillMatch +
+    readinessWeight * breakdown.readiness +
+    ACTIVITY_WEIGHT * breakdown.activity +
+    FRESHNESS_WEIGHT * breakdown.freshness +
+    collabWeight * breakdown.collabScore -
+    breakdown.seenPenalty;
 
-    // Exclude pending / approved requests
-    if (signals.requestedCommunityIds.has(community.id)) continue;
+  return Math.max(0, Math.min(1, total));
+}
 
-    const breakdown = scoreCommunity(community, signals);
-    const { reasonCode, reasonLabel, reasonMatch } = deriveReason(breakdown, community);
+function reasonFor(
+  breakdown: ScoreBreakdown,
+  matched: MatchedSignal | null,
+  confidence: number,
+  community: CommunityWithStats
+): { badge: string; code: RecommendationReasonCode; match: string | null } {
+  const { tagWeight, readinessWeight, collabWeight } = scoreWeights(confidence);
 
-    scored.push({
-      id: community.id,
-      name: community.name,
-      goal: community.goal,
-      description: community.description,
-      max_members: community.max_members,
-      member_count: community.member_count,
-      score: breakdown.total,
-      reasonCode,
-      reasonLabel,
-      reasonMatch,
-    });
+  const contributions: Array<{
+    key: "tag" | "collab" | "activity" | "freshness" | "readiness";
+    value: number;
+  }> = [
+    { key: "tag", value: tagWeight * breakdown.tagSkillMatch },
+    { key: "collab", value: collabWeight * breakdown.collabScore },
+    { key: "activity", value: ACTIVITY_WEIGHT * breakdown.activity },
+    { key: "freshness", value: FRESHNESS_WEIGHT * breakdown.freshness },
+    { key: "readiness", value: readinessWeight * breakdown.readiness },
+  ];
+
+  contributions.sort((a, b) => b.value - a.value);
+  const top = contributions[0];
+
+  switch (top.key) {
+    case "tag":
+      if (!matched) break;
+      if (matched.kind === "skill") {
+        return { badge: "Matches your skills", code: "skill", match: matched.value };
+      }
+      if (matched.kind === "role") {
+        return {
+          badge: `Matches your ${matched.value.toLowerCase()} role`,
+          code: "interest",
+          match: matched.value,
+        };
+      }
+      return {
+        badge: `Matches your ${matched.topic} interests`,
+        code: "interest",
+        match: matched.topic,
+      };
+    case "collab":
+      return { badge: "Popular with similar members", code: "popular", match: null };
+    case "activity":
+      return { badge: "Active this week", code: "available", match: null };
+    case "freshness":
+      return { badge: "New community", code: "new", match: null };
+    case "readiness":
+      return {
+        badge: `${community.member_count} members • Open spots`,
+        code: "available",
+        match: null,
+      };
   }
 
-  // Sort descending by score, then alphabetically by name for stable tie-breaking
-  scored.sort((a, b) =>
-    b.score !== a.score ? b.score - a.score : a.name.localeCompare(b.name)
-  );
+  return { badge: "", code: "none", match: null };
+}
 
-  return scored.slice(0, limit);
+function communityCategory(community: CommunityWithStats): string {
+  const text = `${community.goal} ${community.name}`;
+  const topic = topicsIn(text)[0];
+  return topic ?? (normalizeText(community.goal) || normalizeText(community.name));
+}
+
+function toScoredCandidate(
+  community: CommunityWithStats,
+  signals: UserSignals,
+  now: number,
+  confidence: number
+): ScoredCandidate {
+  const { breakdown, matched } = scoreBreakdown(community, signals, now);
+  const reason = reasonFor(breakdown, matched, confidence, community);
+
+  return {
+    community,
+    score: weightedScore(breakdown, confidence),
+    breakdown,
+    reasonBadge: reason.badge,
+    reasonCode: reason.code,
+    reasonMatch: reason.match,
+  };
+}
+
+function toRecommendation(candidate: ScoredCandidate): ScoredCommunity {
+  return {
+    ...candidate.community,
+    score: candidate.score,
+    scoreBreakdown: candidate.breakdown,
+    reasonBadge: candidate.reasonBadge,
+    reasonCode: candidate.reasonCode,
+    reasonLabel: candidate.reasonBadge,
+    reasonMatch: candidate.reasonMatch,
+  };
+}
+
+/** Score a candidate using normalized signals, with collaborative weight scaled by data volume. */
+export function scoreCommunity(
+  community: CommunityWithStats,
+  signals: UserSignals,
+  now = Date.now()
+): { score: number; scoreBreakdown: ScoreBreakdown } {
+  const { breakdown } = scoreBreakdown(community, signals, now);
+  return {
+    score: weightedScore(breakdown, collaborationConfidence(signals.totalMemberships)),
+    scoreBreakdown: breakdown,
+  };
+}
+
+/**
+ * Rank eligible candidates while keeping small datasets complete and larger
+ * result sets diverse across community goals.
+ */
+export function rankCommunities(
+  candidates: CommunityWithStats[],
+  signals: UserSignals,
+  limit = 5,
+  now = Date.now()
+): ScoredCommunity[] {
+  const maxResults = Math.max(0, Math.min(5, limit));
+  if (maxResults === 0) return [];
+
+  const confidence = collaborationConfidence(signals.totalMemberships);
+  const seen = new Set<string>();
+  const scored = candidates
+    .filter((community) => {
+      if (seen.has(community.id)) return false;
+      seen.add(community.id);
+      return !signals.memberCommunityIds.has(community.id);
+    })
+    .map((community) => toScoredCandidate(community, signals, now, confidence))
+    .sort((a, b) =>
+      b.score !== a.score
+        ? b.score - a.score
+        : a.community.name.localeCompare(b.community.name)
+    );
+
+  if (scored.length <= maxResults) {
+    return scored.map(toRecommendation);
+  }
+
+  const selected: ScoredCandidate[] = [];
+  const selectedIds = new Set<string>();
+  const categoryCounts = new Map<string, number>();
+
+  for (const candidate of scored) {
+    if (selected.length >= Math.min(3, maxResults)) break;
+    const category = communityCategory(candidate.community);
+    const count = categoryCounts.get(category) ?? 0;
+    if (count >= 2) continue;
+
+    selected.push(candidate);
+    selectedIds.add(candidate.community.id);
+    categoryCounts.set(category, count + 1);
+  }
+
+  const bestBy = (values: ScoredCandidate[]) =>
+    values.sort((a, b) =>
+      b.score !== a.score
+        ? b.score - a.score
+        : a.community.name.localeCompare(b.community.name)
+    );
+
+  if (selected.length < maxResults) {
+    const unused = scored.filter(
+      (candidate) => !selectedIds.has(candidate.community.id)
+    );
+
+    const socialProofCandidate = bestBy([...unused]).sort((a, b) => {
+      const readinessActivity =
+        b.breakdown.readiness +
+        b.breakdown.activity -
+        (a.breakdown.readiness + a.breakdown.activity);
+      return readinessActivity || b.score - a.score;
+    })[0];
+
+    if (socialProofCandidate) {
+      selected.push(socialProofCandidate);
+      selectedIds.add(socialProofCandidate.community.id);
+    }
+  }
+
+  if (selected.length < maxResults) {
+    const topThreeCategories = new Set(
+      selected.slice(0, 3).map((candidate) => communityCategory(candidate.community))
+    );
+    const unused = scored.filter(
+      (candidate) =>
+        !selectedIds.has(candidate.community.id) &&
+        !topThreeCategories.has(communityCategory(candidate.community))
+    );
+    const explorationCandidate = unused[0];
+
+    if (explorationCandidate) {
+      selected.push(explorationCandidate);
+      selectedIds.add(explorationCandidate.community.id);
+    }
+  }
+
+  for (const candidate of scored) {
+    if (selected.length >= maxResults) break;
+    if (selectedIds.has(candidate.community.id)) continue;
+    selected.push(candidate);
+    selectedIds.add(candidate.community.id);
+  }
+
+  return selected.slice(0, maxResults).map(toRecommendation);
 }

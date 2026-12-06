@@ -38,6 +38,7 @@ export function useRecommendations(userId: string | null | undefined): UseRecomm
     if (!userId) {
       return;
     }
+    const activeUserId = userId;
 
     let mounted = true;
 
@@ -48,7 +49,7 @@ export function useRecommendations(userId: string | null | undefined): UseRecomm
       setHasNoUserSignals(false);
 
       try {
-        const result: RecommendationResult = await fetchRecommendations(userId as string);
+        const result: RecommendationResult = await fetchRecommendations(activeUserId);
         if (!mounted) return;
         setRecommendations(result.recommendations);
         setHasNoUserSignals(result.hasNoUserSignals);

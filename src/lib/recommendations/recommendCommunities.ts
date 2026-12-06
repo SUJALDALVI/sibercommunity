@@ -1,53 +1,35 @@
-/**
- * Recommendation data-fetching service.
- *
- * Fetches all inputs required by the scoring engine in two parallel
- * Supabase round-trips, then delegates scoring to recommendationScoring.ts.
- *
- * Query strategy (avoids N+1):
- *   Round-trip 1 (parallel):
- *     a) All discoverable communities (uses new discovery RLS policy)
- *     b) Current user's interests from user_interests
- *     c) Current user's skills from user_skills
- *     d) Current user's community memberships
- *     e) Current user's join requests (pending/approved)
- *   Round-trip 2:
- *     Member counts via aggregation per community
- *
- * Total: 2 sequential round-trips, each containing parallel queries.
- * No N+1 queries — member counts are fetched as a single aggregation.
- */
-
 import { supabase } from "@/lib/supabase/supabase";
 import type {
-  CommunityWithCount,
-  UserSignals,
+  CommunityWithStats,
+  RecommendationEventType,
+  RecentRecommendationEvents,
   ScoredCommunity,
+  UserSignals,
 } from "./recommendationTypes";
 import { rankCommunities } from "./recommendationScoring";
 
-// Maximum candidate communities to fetch before scoring.
-// Keeps query size bounded; 80 is ample for scoring accuracy.
-const MAX_CANDIDATES = 80;
-
-// Maximum recommendations to return to the UI.
+const MAX_CANDIDATES = 50;
 export const MAX_RECOMMENDATIONS = 5;
+const SEEN_WINDOW_DAYS = 7;
 
-// ── Internal fetch helpers ────────────────────────────────────────────────────
+export interface RecommendationResult {
+  recommendations: ScoredCommunity[];
+  hasNoUserSignals: boolean;
+}
 
-async function fetchCandidateCommunities(): Promise<
-  Array<{ id: string; name: string; goal: string; description: string | null; max_members: number; created_at: string }>
-> {
-  const { data, error } = await supabase
-    .from("communities")
-    .select("id, name, goal, description, max_members, created_at")
-    .order("created_at", { ascending: false })
-    .limit(MAX_CANDIDATES);
+async function fetchCandidateCommunities(
+  userId: string
+): Promise<CommunityWithStats[]> {
+  const { data, error } = await supabase.rpc("get_discovery_candidates", {
+    p_user_id: userId,
+    p_limit: MAX_CANDIDATES,
+  });
 
   if (error) {
-    throw new Error(`Failed to fetch communities: ${error.message}`);
+    throw new Error(`Failed to fetch discovery candidates: ${error.message}`);
   }
-  return data ?? [];
+
+  return (data ?? []) as CommunityWithStats[];
 }
 
 async function fetchUserInterests(userId: string): Promise<string[]> {
@@ -57,10 +39,10 @@ async function fetchUserInterests(userId: string): Promise<string[]> {
     .eq("user_id", userId);
 
   if (error) {
-    // Non-fatal: user may have skipped onboarding interests
     console.warn("fetchUserInterests:", error.message);
     return [];
   }
+
   return (data ?? []).map((row: { interest: string }) => row.interest);
 }
 
@@ -71,117 +53,178 @@ async function fetchUserSkills(userId: string): Promise<string[]> {
     .eq("user_id", userId);
 
   if (error) {
-    // Non-fatal: user may have skipped skills step
     console.warn("fetchUserSkills:", error.message);
     return [];
   }
+
   return (data ?? []).map((row: { skill: string }) => row.skill);
 }
 
-async function fetchUserMemberCommunityIds(userId: string): Promise<string[]> {
+async function fetchUserRole(userId: string): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id", userId)
+    .maybeSingle();
+
+  if (error) {
+    console.warn("fetchUserRole:", error.message);
+    return null;
+  }
+
+  return data?.role ?? null;
+}
+
+async function fetchUserCommunityIds(userId: string): Promise<string[]> {
   const { data, error } = await supabase
     .from("community_members")
     .select("community_id")
     .eq("user_id", userId);
 
   if (error) {
-    console.warn("fetchUserMemberCommunityIds:", error.message);
+    console.warn("fetchUserCommunityIds:", error.message);
     return [];
   }
+
   return (data ?? []).map((row: { community_id: string }) => row.community_id);
 }
 
-async function fetchUserRequestedCommunityIds(userId: string): Promise<string[]> {
-  const { data, error } = await supabase
-    .from("community_join_requests")
-    .select("community_id")
-    .eq("user_id", userId)
-    .in("status", ["pending", "approved"]);
+async function fetchTotalMemberships(): Promise<number> {
+  const { count, error } = await supabase
+    .from("community_members")
+    .select("community_id", { count: "exact", head: true });
 
   if (error) {
-    console.warn("fetchUserRequestedCommunityIds:", error.message);
-    return [];
+    console.warn("fetchTotalMemberships:", error.message);
+    return 0;
   }
-  return (data ?? []).map((row) => row.community_id);
+
+  return count ?? 0;
 }
 
-/**
- * Fetch member counts for a list of community IDs.
- * Uses a single query — not N individual queries.
- * Returns a Map<communityId, count>.
- */
-async function fetchMemberCounts(communityIds: string[]): Promise<Map<string, number>> {
+async function fetchMembershipsByCommunity(
+  communityIds: string[]
+): Promise<Map<string, Set<string>>> {
   if (communityIds.length === 0) return new Map();
 
-  // Supabase JS v2 does not expose GROUP BY directly.
-  // We fetch all relevant membership rows and aggregate in JS.
-  // With MAX_CANDIDATES = 80, this is at most 80 × avg_members rows.
-  // For large deployments a DB function would be preferable, but at
-  // this scale JS aggregation is fast and avoids a migration dependency.
   const { data, error } = await supabase
     .from("community_members")
-    .select("community_id")
+    .select("community_id, user_id")
     .in("community_id", communityIds);
 
   if (error) {
-    console.warn("fetchMemberCounts:", error.message);
+    console.warn("fetchMembershipsByCommunity:", error.message);
     return new Map();
   }
 
-  const counts = new Map<string, number>();
+  const memberships = new Map<string, Set<string>>();
   for (const row of data ?? []) {
-    const cid = row.community_id;
-    counts.set(cid, (counts.get(cid) ?? 0) + 1);
+    const members = memberships.get(row.community_id) ?? new Set<string>();
+    members.add(row.user_id);
+    memberships.set(row.community_id, members);
   }
-  return counts;
+  return memberships;
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
+async function fetchRecentEvents(
+  userId: string,
+  communityIds: string[]
+): Promise<Map<string, RecentRecommendationEvents>> {
+  if (communityIds.length === 0) return new Map();
 
-export interface RecommendationResult {
-  recommendations: ScoredCommunity[];
-  /** True when the user has no interests and no skills (affects empty-state copy) */
-  hasNoUserSignals: boolean;
+  const since = new Date(
+    Date.now() - SEEN_WINDOW_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString();
+  const { data, error } = await supabase
+    .from("recommendation_events")
+    .select("community_id, event_type")
+    .eq("user_id", userId)
+    .gte("created_at", since)
+    .in("community_id", communityIds);
+
+  if (error) {
+    console.warn("fetchRecentRecommendationEvents:", error.message);
+    return new Map();
+  }
+
+  const events = new Map<string, RecentRecommendationEvents>();
+  for (const row of data ?? []) {
+    const counts = events.get(row.community_id) ?? {
+      impressions: 0,
+      views: 0,
+      requests: 0,
+    };
+
+    if (row.event_type === "impression") counts.impressions++;
+    if (row.event_type === "view") counts.views++;
+    if (row.event_type === "request") counts.requests++;
+    events.set(row.community_id, counts);
+  }
+
+  return events;
 }
 
-/**
- * Fetch all required data and return ranked community recommendations
- * for the currently authenticated user.
- *
- * @param userId - The authenticated user's UUID.
- * @throws Error when Supabase queries fail (caller should handle).
- */
-export async function fetchRecommendations(userId: string): Promise<RecommendationResult> {
-  // Round-trip 1: all user signals + community candidates in parallel
-  const [candidates, interests, skills, memberIds, requestedIds] = await Promise.all([
-    fetchCandidateCommunities(),
+export async function fetchRecommendations(
+  userId: string
+): Promise<RecommendationResult> {
+  const [
+    candidates,
+    interests,
+    skills,
+    role,
+    memberCommunityIds,
+    totalMemberships,
+  ] = await Promise.all([
+    fetchCandidateCommunities(userId),
     fetchUserInterests(userId),
     fetchUserSkills(userId),
-    fetchUserMemberCommunityIds(userId),
-    fetchUserRequestedCommunityIds(userId),
+    fetchUserRole(userId),
+    fetchUserCommunityIds(userId),
+    fetchTotalMemberships(),
   ]);
 
-  // Round-trip 2: member counts for candidate communities
-  const candidateIds = candidates.map((c) => c.id);
-  const memberCounts = await fetchMemberCounts(candidateIds);
-
-  // Enrich candidates with member counts
-  const enriched: CommunityWithCount[] = candidates.map((c) => ({
-    ...c,
-    member_count: memberCounts.get(c.id) ?? 0,
-  }));
+  const candidateIds = candidates.map((candidate) => candidate.id);
+  const relevantCommunityIds = [
+    ...new Set([...candidateIds, ...memberCommunityIds]),
+  ];
+  const [membershipsByCommunity, recentEventsByCommunity] = await Promise.all([
+    fetchMembershipsByCommunity(relevantCommunityIds),
+    fetchRecentEvents(userId, candidateIds),
+  ]);
 
   const signals: UserSignals = {
     interests,
     skills,
-    memberCommunityIds: new Set(memberIds),
-    requestedCommunityIds: new Set(requestedIds),
+    role,
+    memberCommunityIds: new Set(memberCommunityIds),
+    membershipsByCommunity,
+    totalMemberships,
+    recentEventsByCommunity,
   };
-
-  const recommendations = rankCommunities(enriched, signals, MAX_RECOMMENDATIONS);
 
   return {
-    recommendations,
-    hasNoUserSignals: interests.length === 0 && skills.length === 0,
+    recommendations: rankCommunities(
+      candidates,
+      signals,
+      MAX_RECOMMENDATIONS
+    ),
+    hasNoUserSignals:
+      interests.length === 0 && skills.length === 0 && !role,
   };
+}
+
+export async function trackRecommendationEvent(
+  userId: string,
+  communityId: string,
+  eventType: RecommendationEventType
+): Promise<void> {
+  const { error } = await supabase.from("recommendation_events").insert({
+    user_id: userId,
+    community_id: communityId,
+    event_type: eventType,
+  });
+
+  if (error) {
+    throw new Error(`Failed to track recommendation event: ${error.message}`);
+  }
 }

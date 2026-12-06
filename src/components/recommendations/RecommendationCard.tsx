@@ -14,6 +14,8 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Users, UserPlus, CheckCircle, Clock } from "lucide-react";
 import { joinCommunity } from "@/lib/communities";
+import useAuth from "@/hooks/useAuth";
+import { trackRecommendationEvent } from "@/lib/recommendations/recommendCommunities";
 import RecommendationReason from "./RecommendationReason";
 import type { ScoredCommunity } from "@/lib/recommendations/recommendationTypes";
 
@@ -23,13 +25,27 @@ interface RecommendationCardProps {
 
 export default function RecommendationCard({ community }: RecommendationCardProps) {
   const router = useRouter();
+  const { user } = useAuth();
   const [requestState, setRequestState] = useState<"idle" | "pending" | "loading" | "error">("idle");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const isFull = community.member_count >= community.max_members;
+  const isFull =
+    community.max_members !== null &&
+    community.member_count >= community.max_members;
+
+  const recordEvent = (eventType: "view" | "request") => {
+    if (!user?.id) return;
+
+    void trackRecommendationEvent(user.id, community.id, eventType).catch(
+      (trackingError: unknown) => {
+        console.warn(`Unable to track recommendation ${eventType}:`, trackingError);
+      }
+    );
+  };
 
   const handleRequest = async () => {
-    if (requestState !== "idle") return;
+    if (requestState === "loading" || requestState === "pending") return;
+    recordEvent("request");
     setRequestState("loading");
     setErrorMsg(null);
     try {
@@ -43,11 +59,12 @@ export default function RecommendationCard({ community }: RecommendationCardProp
   };
 
   const handleView = () => {
+    recordEvent("view");
     router.push(`/community/${community.id}`);
   };
 
   const memberDisplay =
-    community.max_members > 0
+    community.max_members !== null && community.max_members > 0
       ? `${community.member_count} / ${community.max_members} members`
       : `${community.member_count} members`;
 
@@ -64,7 +81,7 @@ export default function RecommendationCard({ community }: RecommendationCardProp
         </button>
         <RecommendationReason
           reasonCode={community.reasonCode}
-          reasonLabel={community.reasonLabel}
+          reasonBadge={community.reasonBadge}
         />
       </div>
 
