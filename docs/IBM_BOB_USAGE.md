@@ -47,6 +47,7 @@ were reviewed by the team.
 
 - Vaishnav Gole
 - Sujal Dalvi
+- Shaan Sayyad
 
 ## Repository
 
